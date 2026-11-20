@@ -1,0 +1,150 @@
+import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+export const name = 'session-delete-menu';
+export const inject = ['webServer', 'connection', 'workspaceRegistry', 'sessionPersistence', 'sessions', 'agents'];
+const route = '/_dsh-session-delete-menu';
+const idPattern = /^session-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+
+class Refused extends Error {
+  constructor(status, code) { super(code); this.status = status; }
+}
+
+function reply(res, status, body) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+function locatedDisposer(ctx, sessionId) {
+  // rc.5 does not expose disposal of web-owned agents. Use the original
+  // lifecycle effect, which drains the writer and releases both registries.
+  const label = 'agentLoop.lifecycle(' + sessionId + ')';
+  const matches = [];
+  for (const runtime of ctx.registry.values()) {
+    for (const fiber of runtime.fibers) {
+      for (const effect of fiber._disposables ?? []) {
+        if (effect[Symbol.for('cordis.effect')]?.label === label) matches.push(effect);
+      }
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+async function verifyDir(root, path) {
+  const info = await lstat(path);
+  if (!info.isDirectory() || info.isSymbolicLink() || (await realpath(path)) !== path) {
+    throw new Refused(409, 'unsupported-storage');
+  }
+  const parts = relative(root, path).split(sep);
+  if (!parts[0] || parts[0] === '..' || isAbsolute(parts.join(sep))) throw new Refused(409, 'unsupported-storage');
+  return parts;
+}
+
+async function verifiedPaths(persistence, id, stat) {
+  const location = stat?.location;
+  if (stat?.header?.id !== id || location?.kind !== 'jsonl' || !isAbsolute(location.path) ||
+      !/^session\.v\d+\.jsonl(?:\.zstd)?$/.test(basename(location.path)) ||
+      typeof persistence.root !== 'string' || !isAbsolute(persistence.root)) {
+    throw new Refused(409, 'unsupported-storage');
+  }
+  const root = await realpath(persistence.root);
+  const source = dirname(resolve(root, relative(persistence.root, location.path)));
+  const parts = await verifyDir(root, source);
+  if (parts.length !== 2 || parts[1] !== id) throw new Refused(409, 'unsupported-storage');
+  const file = join(source, basename(location.path));
+  const info = await lstat(file);
+  if (!info.isFile() || info.isSymbolicLink()) throw new Refused(409, 'unsupported-storage');
+  const home = dirname(root);
+  const trash = join(home, '.session-trash');
+  const group = join(trash, parts[0]);
+  await mkdir(trash, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+  await verifyDir(home, trash);
+  await mkdir(group, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+  await verifyDir(trash, group);
+  return { source, dest: join(group, Date.now() + '-' + randomUUID() + '__' + id) };
+}
+
+function idle(agent) {
+  return !agent || (agent.status === 'idle' && agent.phase?.kind === 'idle' && !agent.inbox.hasPending);
+}
+
+async function moveSession(ctx, id) {
+  const workspace = ctx.workspaceRegistry.list().find(item => item.sessionIds.includes(id));
+  if (!workspace) throw new Refused(404, 'not-found');
+  const activity = await ctx.waterfall('workspace/session-activity', { sessionId: id }, () => Promise.resolve([]));
+  const agent = ctx.agents.get(id);
+  if (activity.length || !idle(agent)) throw new Refused(409, 'busy');
+
+  const persistence = ctx.sessionPersistence;
+  let stat = await persistence.stat(id);
+  const header = ctx.sessions.get(id)?.header ?? stat?.header;
+  if (header?.origin === 'subagent' || header?.delegationDepth > 0) throw new Refused(409, 'unsupported-storage');
+  if (!header || (!stat?.location && !agent)) throw new Refused(404, 'not-found');
+  const dispose = agent && locatedDisposer(ctx, id);
+  if ((agent && !dispose) || (!agent && ctx.sessions.get(id))) throw new Refused(409, 'live-session');
+  if (agent) {
+    if (ctx.agents.get(id) !== agent || !idle(agent)) throw new Refused(409, 'busy');
+    // Materialize any deferred data before retiring the agent.
+    if (!stat?.location) await ctx.sessions.flush(agent.session);
+    if (ctx.agents.get(id) !== agent || !idle(agent)) throw new Refused(409, 'busy');
+    await dispose();
+    if (ctx.agents.get(id) || ctx.sessions.get(id)) throw new Refused(409, 'live-session');
+    stat = await persistence.stat(id);
+  }
+  const { source, dest } = await verifiedPaths(persistence, id, stat);
+  // A write claim prevents moving data still owned by another DSH process.
+  // On Windows the claim is a named semaphore, not an open file handle.
+  const writer = await persistence.open(id, 'write').catch(error => {
+    if (error.name === 'SessionAlreadyOwnedError') throw new Refused(409, 'busy');
+    throw error;
+  });
+  try {
+    const current = await persistence.stat(id);
+    if (current?.location?.path !== stat.location.path || ctx.sessions.get(id) || ctx.agents.get(id)) {
+      throw new Refused(409, 'live-session');
+    }
+    await rename(source, dest);
+    try {
+      await workspace.detachSession(id);
+    } catch (error) {
+      await rename(dest, source);
+      throw error;
+    }
+  } finally {
+    await writer.close();
+  }
+
+  for (const method of ['unpinSession', 'unarchiveSession']) {
+    try { await ctx.workspaceRegistry[method](id); }
+    catch (error) { ctx.logger.warn('Deleted session metadata could not be cleared: ' + String(error)); }
+  }
+}
+
+export function apply(ctx) {
+  const deleting = new Set();
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact', path: route,
+    async handler(req, res) {
+      if (req.method !== 'POST') return reply(res, 405, { code: 'method' });
+      const admission = ctx.connection.admit(req);
+      if (admission.peer?.principal?.kind !== 'owner' || req.headers['x-dsh-session-delete'] !== 'confirmed') {
+        return reply(res, admission.rejection ?? 403, { code: 'forbidden' });
+      }
+      const id = new URL(req.url, 'http://localhost').searchParams.get('id');
+      if (!idPattern.test(id ?? '')) return reply(res, 400, { code: 'invalid' });
+      if (deleting.has(id)) return reply(res, 409, { code: 'busy' });
+      deleting.add(id);
+      try {
+        await moveSession(ctx, id);
+        reply(res, 200, { ok: true });
+      } catch (error) {
+        if (error instanceof Refused) reply(res, error.status, { code: error.message });
+        else {
+          ctx.logger.warn('Failed to move a session to backup: ' + String(error));
+          reply(res, 500, { code: 'failed' });
+        }
+      } finally { deleting.delete(id); }
+    },
+  }));
+}

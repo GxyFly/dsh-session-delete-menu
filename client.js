@@ -36,7 +36,7 @@ window.__ModuleLoader__.load({
             const res = await fetch('/_dsh-session-delete-menu?id=' + encodeURIComponent(item.sessionId), {
               method: 'POST', credentials: 'same-origin', headers: { 'x-dsh-session-delete': 'confirmed' },
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({ code: res.status === 401 || res.status === 403 ? 'forbidden' : 'failed' }));
             if (!res.ok || data.ok !== true) throw Error(failure[data.code] ?? '删除失败，请重试。');
             setTarget(null);
             ctx.contextMenus.notify('对话已删除，记录已移到本地备份。', true);

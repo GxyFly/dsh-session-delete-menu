@@ -4,13 +4,15 @@ DeepSeek Harness 桌面插件。右键左侧列表中的会话，选择红色的
 
 ## 安装
 
-**适配 Windows 上的 DSH Desktop 0.2.2-rc.5。** 从 [GitHub Releases](https://github.com/GxyFly/dsh-session-delete-menu/releases) 下载 `.tgz`，用 Desktop 自带 CLI 安装，再重启 DSH。请按实际位置替换路径：
+**适配 Windows 上的 DSH Desktop 0.3.0-rc.1。** 从 [GitHub Releases](https://github.com/GxyFly/dsh-session-delete-menu/releases) 下载 `.tgz`，用 Desktop 自带 CLI 安装，再重启 DSH。请按实际位置替换路径：
 
 ```powershell
-& 'C:\path\to\dsh\resources\runtime\cli\bin\dsh.cmd' plugin --profile desktop add 'C:\path\to\dsh-session-delete-menu-0.1.0.tgz'
+& 'C:\path\to\dsh\resources\runtime\cli\bin\dsh.cmd' plugin --profile desktop add 'C:\path\to\dsh-session-delete-menu-0.1.1.tgz'
 ```
 
 卸载：用同一 CLI 执行 `plugin --profile desktop remove dsh-session-delete-menu`。卸载不会自动恢复备份。
+
+较早的 0.2.2 宿主请使用 GitHub Releases 中对应的旧插件版本。
 
 ## 使用与恢复
 
@@ -22,6 +24,6 @@ DeepSeek Harness 桌面插件。右键左侧列表中的会话，选择红色的
 
 ## 构建与验证
 
-使用 Node.js 24.9 或更高版本。源码可直接运行；执行 `npm pack` 生成安装包。已在独立的 Windows rc.5 环境验证确认、取消、备份及重启后列表结果。
+使用 Node.js 24.9 或更高版本。源码可直接运行；执行 `npm pack` 生成安装包。已在独立的 Windows 0.3.0-rc.1 Web 配置验证确认、取消、备份及重启后列表结果。
 
 [MIT 许可证](LICENSE)。本项目是独立第三方插件。

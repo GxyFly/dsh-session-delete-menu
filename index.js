@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { randomUUID } from 'node:crypto';
 
 export const name = 'session-delete-menu';
-export const inject = ['webServer', 'connection', 'workspaceRegistry', 'sessionPersistence', 'sessions', 'agents'];
+export const inject = ['webServer', 'workspaceRegistry', 'sessionPersistence', 'sessions', 'agents'];
 const route = '/_dsh-session-delete-menu';
 const idPattern = /^session-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 
@@ -124,12 +124,11 @@ async function moveSession(ctx, id) {
 export function apply(ctx) {
   const deleting = new Set();
   ctx.effect(() => ctx.webServer.register({
-    kind: 'exact', path: route,
-    async handler(req, res) {
+    kind: 'exact', auth: 'required', path: route,
+    async handler(req, res, peer) {
       if (req.method !== 'POST') return reply(res, 405, { code: 'method' });
-      const admission = ctx.connection.admit(req);
-      if (admission.peer?.principal?.kind !== 'owner' || req.headers['x-dsh-session-delete'] !== 'confirmed') {
-        return reply(res, admission.rejection ?? 403, { code: 'forbidden' });
+      if (peer?.principal?.kind !== 'owner' || req.headers['x-dsh-session-delete'] !== 'confirmed') {
+        return reply(res, 403, { code: 'forbidden' });
       }
       const id = new URL(req.url, 'http://localhost').searchParams.get('id');
       if (!idPattern.test(id ?? '')) return reply(res, 400, { code: 'invalid' });

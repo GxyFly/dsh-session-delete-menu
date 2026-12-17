@@ -66,12 +66,13 @@ async function verifiedPaths(persistence, id, stat) {
 }
 
 function idle(agent) {
-  return !agent || (agent.status === 'idle' && agent.phase?.kind === 'idle' && !agent.inbox.hasPending);
+  return !agent || (agent.status === 'idle' && agent.phase?.kind === 'idle' && agent.inbox?.hasPending === false);
 }
 
 async function moveSession(ctx, id) {
   const workspace = ctx.workspaceRegistry.list().find(item => item.sessionIds.includes(id));
   if (!workspace) throw new Refused(404, 'not-found');
+  if (typeof workspace.detachSession !== 'function') throw new Refused(409, 'unsupported-storage');
   const activity = await ctx.waterfall('workspace/session-activity', { sessionId: id }, () => Promise.resolve([]));
   const agent = ctx.agents.get(id);
   if (activity.length || !idle(agent)) throw new Refused(409, 'busy');
@@ -122,6 +123,12 @@ async function moveSession(ctx, id) {
 }
 
 export function apply(ctx) {
+  if (typeof ctx.webServer?.register !== 'function' || typeof ctx.workspaceRegistry?.list !== 'function' ||
+      typeof ctx.sessionPersistence?.stat !== 'function' || typeof ctx.sessionPersistence.open !== 'function' ||
+      typeof ctx.sessions?.get !== 'function' || typeof ctx.agents?.get !== 'function') {
+    ctx.logger.warn('Session deletion is unavailable: required host capabilities are missing');
+    return;
+  }
   const deleting = new Set();
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact', auth: 'required', path: route,
